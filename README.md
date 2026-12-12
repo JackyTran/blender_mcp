@@ -1,0 +1,145 @@
+# Blender MCP (Intel and Apple Silicon Macs)
+
+Control Blender from Claude through the Model Context Protocol (MCP).
+
+This bridge uses only plain Python, with nothing to compile and no packages to
+install. It runs on **Intel (x86_64)** and **Apple Silicon** Macs, and on any
+platform that has Blender and Python 3.8 or newer.
+
+```
+Claude  ──stdio──▶  server.py  ──TCP 127.0.0.1:9876──▶  Blender add-on  ──▶  bpy
+```
+
+## Files
+
+| File | Purpose |
+|------|---------|
+| `blender_mcp_addon.py` | Blender add-on. It runs a local socket server inside Blender and carries out commands on Blender's main thread. |
+| `server.py` | MCP server that Claude starts. It turns tool calls into commands for the add-on. |
+| `CLAUDE.md` | Security rules the AI follows in this project. |
+| `.claude/settings.json` | Claude Code permission rules that enforce the security rules. |
+
+## Requirements
+
+- Blender 3.0 or newer (tested with Blender 4.5 LTS on an Intel Mac)
+- Python 3.8 or newer (`/usr/local/bin/python3` or any `python3`)
+- Claude Code or the Claude Desktop app
+
+## Installation
+
+### 1. Install the Blender add-on
+
+**Option A, from Blender's menus**
+1. Open Blender, then go to **Edit → Preferences → Add-ons**.
+2. Click **Install…** (on Blender 4.2 or newer: the **⌄** menu, then **Install from Disk…**).
+3. Choose `blender_mcp_addon.py`.
+4. Turn on **Blender MCP Bridge**.
+
+**Option B, from the command line (Blender 4.5)**
+```bash
+D="$HOME/Library/Application Support/Blender/4.5/scripts/addons"
+mkdir -p "$D" && cp blender_mcp_addon.py "$D/"
+/Applications/Blender.app/Contents/MacOS/Blender -b --python-expr \
+  'import bpy, addon_utils; addon_utils.enable("blender_mcp_addon", default_set=True, persistent=True); bpy.ops.wm.save_userpref()'
+```
+If your Blender version isn't 4.5, change `4.5` in the path to match it.
+
+The server starts automatically when Blender opens. To check it, look in the
+**3D Viewport → sidebar (press N) → MCP** tab, which shows the status and has
+**Start**/**Stop** buttons.
+
+### 2. Connect Claude
+
+**Claude Code**
+```bash
+claude mcp add --scope user blender -- python3 /full/path/to/server.py
+claude mcp list   # should show: blender ... ✔ Connected
+```
+
+**Claude Desktop**: edit
+`~/Library/Application Support/Claude/claude_desktop_config.json`:
+```json
+{
+  "mcpServers": {
+    "blender": {
+      "command": "/usr/local/bin/python3",
+      "args": ["/full/path/to/server.py"]
+    }
+  }
+}
+```
+Then restart Claude Desktop.
+
+## Usage
+
+1. Open Blender.
+2. Start a new Claude session.
+3. Ask in plain language, for example:
+   - "Describe the current Blender scene."
+   - "Add a low-poly tree with brown trunk and green leaves, then show me a screenshot."
+   - "Set up three-point lighting and a camera looking at Suzanne, then render it."
+
+### Tools
+
+| Tool | Description |
+|------|-------------|
+| `get_scene_info` | Lists objects, materials, render engine, frame range, and active object. |
+| `get_object_info` | Shows an object's transform, dimensions, materials, modifiers, and mesh stats. |
+| `execute_blender_code` | Runs Python inside Blender (`bpy` is already imported). Use `print()` to return output. |
+| `get_viewport_screenshot` | Returns a PNG of the 3D viewport (`max_size` defaults to 1024 px). |
+| `render_image` | Renders with the active camera and returns the image. |
+
+## Configuration
+
+| Environment variable | Default | Meaning |
+|----------------------|---------|---------|
+| `BLENDER_HOST` | `127.0.0.1` | Host the add-on listens on |
+| `BLENDER_PORT` | `9876` | Port the add-on listens on |
+
+To change the port inside Blender, edit `PORT` at the top of
+`blender_mcp_addon.py` as well.
+
+## Security
+
+- The add-on accepts connections only from this Mac (`127.0.0.1`).
+- **`execute_blender_code` runs any Python code with your user's full access.**
+  Read the code before you approve it, and save your work before large changes.
+- `CLAUDE.md` tells the AI not to read, copy, or upload secrets such as SSH keys,
+  cloud credentials, `.env` files, keys, the Keychain, or browser data.
+- `.claude/settings.json` enforces this in Claude Code. It blocks reading
+  sensitive files and running upload or network commands, and it asks before each
+  `execute_blender_code` call, each web fetch, and each artifact publish.
+- These protections apply only when Claude Code is started in this folder. They
+  lower the risk but can't remove it completely.
+
+## Troubleshooting
+
+| Problem | Fix |
+|---------|-----|
+| "Cannot connect to Blender on port 9876" | Open Blender and check the MCP tab in the sidebar. If it says Stopped, click **Start**. |
+| "Address already in use" in Blender's console | Another Blender window is already using the port. Close it or change the port. |
+| Screenshot fails: "No 3D Viewport found" | Show a 3D Viewport in the current workspace. |
+| A render takes a long time | Commands time out after 10 minutes. Lower samples or resolution. |
+| Claude doesn't list the tools | Run `claude mcp list`, then start a new Claude session. |
+
+To see the add-on's logs, start Blender from Terminal:
+```bash
+/Applications/Blender.app/Contents/MacOS/Blender
+```
+
+## Testing without Claude
+
+With Blender open and the add-on running:
+```bash
+printf '%s\n' \
+'{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}' \
+'{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"get_scene_info","arguments":{}}}' \
+| python3 server.py
+```
+
+## Uninstall
+
+```bash
+claude mcp remove blender --scope user
+rm "$HOME/Library/Application Support/Blender/4.5/scripts/addons/blender_mcp_addon.py"
+```
