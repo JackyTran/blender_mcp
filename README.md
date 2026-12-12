@@ -27,6 +27,11 @@ Claude  ──stdio──▶  server.py  ──TCP 127.0.0.1:9876──▶  Blen
 
 ## Installation
 
+> **Apple Silicon Mac or Blender 5.0 or newer?**
+> You can also use the official plugin/extension from
+> [Blender Lab](https://www.blender.org/lab/) instead of the add-on in this
+> repository. Follow the install steps on that page.
+
 ### 1. Install the Blender add-on
 
 **Option A, from Blender's menus**
