@@ -148,3 +148,7 @@ printf '%s\n' \
 claude mcp remove blender --scope user
 rm "$HOME/Library/Application Support/Blender/4.5/scripts/addons/blender_mcp_addon.py"
 ```
+
+## License
+
+Released under the [MIT License](LICENSE).
