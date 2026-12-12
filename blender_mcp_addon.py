@@ -1,8 +1,8 @@
 bl_info = {
     "name": "Blender MCP Bridge",
     "author": "local",
-    "version": (1, 0, 0),
-    "blender": (3, 0, 0),
+    "version": (1, 1, 0),
+    "blender": (3, 2, 0),
     "location": "View3D > Sidebar > MCP",
     "description": "Socket server so an MCP client (Claude) can control Blender",
     "category": "Interface",
@@ -18,6 +18,8 @@ import os
 import tempfile
 import traceback
 import contextlib
+import math
+from mathutils import Vector
 
 HOST = "127.0.0.1"
 PORT = 9876
@@ -62,6 +64,7 @@ def cmd_get_object_info(params):
         "type": o.type,
         "location": list(o.location),
         "rotation_euler": list(o.rotation_euler),
+        "rotation_degrees": [round(math.degrees(v), 4) for v in o.rotation_euler],
         "scale": list(o.scale),
         "dimensions": list(o.dimensions),
         "parent": o.parent.name if o.parent else None,
@@ -131,6 +134,276 @@ def cmd_render(params):
     return {"filepath": path}
 
 
+# ---------------------------------------------------------------- typed tools
+# Checked inputs instead of raw Python. Rotations are in degrees.
+
+def _ui_context():
+    """Context override with a window (and 3D view if any) so operators work
+    when called from a timer. In background mode there is no window."""
+    wm = bpy.context.window_manager
+    if wm is None or not wm.windows:
+        return contextlib.nullcontext()
+    window, area = _find_view3d()
+    window = window or wm.windows[0]
+    kw = {"window": window, "screen": window.screen}
+    if area is not None:
+        kw["area"] = area
+    return bpy.context.temp_override(**kw)
+
+
+def _vec3(value, field, default=None):
+    if value is None:
+        return default
+    if isinstance(value, (int, float)):
+        return (float(value),) * 3
+    if not isinstance(value, (list, tuple)) or len(value) != 3 \
+            or not all(isinstance(v, (int, float)) for v in value):
+        raise ValueError(f"'{field}' must be a list of 3 numbers")
+    return tuple(float(v) for v in value)
+
+
+def _color(value, field):
+    if value is None:
+        return None
+    if not isinstance(value, (list, tuple)) or len(value) not in (3, 4) \
+            or not all(isinstance(v, (int, float)) for v in value):
+        raise ValueError(f"'{field}' must be [r, g, b] or [r, g, b, a] with values 0-1")
+    c = [min(max(float(v), 0.0), 1.0) for v in value]
+    return tuple(c + [1.0] * (4 - len(c)))
+
+
+def _radians(deg):
+    return tuple(math.radians(v) for v in deg)
+
+
+def _get_object(name):
+    o = bpy.data.objects.get(name or "")
+    if o is None:
+        raise ValueError(f"Object not found: {name}")
+    return o
+
+
+def _active_collection():
+    return bpy.context.view_layer.active_layer_collection.collection
+
+
+def _summary(o):
+    return {
+        "name": o.name,
+        "type": o.type,
+        "location": [round(v, 4) for v in o.location],
+        "rotation_degrees": [round(math.degrees(v), 4) for v in o.rotation_euler],
+        "scale": [round(v, 4) for v in o.scale],
+    }
+
+
+PRIMITIVES = {
+    "cube": lambda s: bpy.ops.mesh.primitive_cube_add(size=s),
+    "plane": lambda s: bpy.ops.mesh.primitive_plane_add(size=s),
+    "uv_sphere": lambda s: bpy.ops.mesh.primitive_uv_sphere_add(radius=s / 2),
+    "ico_sphere": lambda s: bpy.ops.mesh.primitive_ico_sphere_add(radius=s / 2),
+    "cylinder": lambda s: bpy.ops.mesh.primitive_cylinder_add(radius=s / 2, depth=s),
+    "cone": lambda s: bpy.ops.mesh.primitive_cone_add(radius1=s / 2, depth=s),
+    "torus": lambda s: bpy.ops.mesh.primitive_torus_add(major_radius=s / 2, minor_radius=s / 8),
+    "monkey": lambda s: bpy.ops.mesh.primitive_monkey_add(size=s),
+}
+
+
+def cmd_create_primitive(params):
+    kind = (params.get("type") or "").lower()
+    if kind not in PRIMITIVES:
+        raise ValueError(f"Unknown primitive '{kind}'. Use one of: {', '.join(PRIMITIVES)}")
+    size = float(params.get("size", 2.0))
+    if size <= 0:
+        raise ValueError("'size' must be greater than 0")
+    location = _vec3(params.get("location"), "location", (0.0, 0.0, 0.0))
+    rotation = _vec3(params.get("rotation"), "rotation", (0.0, 0.0, 0.0))
+    scale = _vec3(params.get("scale"), "scale", (1.0, 1.0, 1.0))
+
+    with _ui_context():
+        if bpy.context.object and bpy.context.object.mode != "OBJECT":
+            bpy.ops.object.mode_set(mode="OBJECT")
+        PRIMITIVES[kind](size)
+    o = bpy.context.view_layer.objects.active
+    o.location = location
+    o.rotation_euler = _radians(rotation)
+    o.scale = scale
+    if params.get("name"):
+        o.name = params["name"]
+        o.data.name = params["name"]
+    if params.get("smooth"):
+        for p in o.data.polygons:
+            p.use_smooth = True
+    return _summary(o)
+
+
+def cmd_set_transform(params):
+    o = _get_object(params.get("name"))
+    loc = _vec3(params.get("location"), "location")
+    rot = _vec3(params.get("rotation"), "rotation")
+    scale = _vec3(params.get("scale"), "scale")
+    if loc is None and rot is None and scale is None:
+        raise ValueError("Give at least one of 'location', 'rotation', 'scale'")
+    if loc is not None:
+        o.location = loc
+    if rot is not None:
+        o.rotation_mode = "XYZ"
+        o.rotation_euler = _radians(rot)
+    if scale is not None:
+        o.scale = scale
+    return _summary(o)
+
+
+def _set_input(node, names, value):
+    for n in names:
+        if n in node.inputs:
+            node.inputs[n].default_value = value
+            return True
+    return False
+
+
+def cmd_set_material(params):
+    o = _get_object(params.get("name"))
+    if not hasattr(o.data, "materials"):
+        raise ValueError(f"Object '{o.name}' ({o.type}) cannot have materials")
+    color = _color(params.get("color"), "color")
+    emission = _color(params.get("emission_color"), "emission_color")
+
+    mat_name = params.get("material") or f"{o.name}_Material"
+    mat = bpy.data.materials.get(mat_name) or bpy.data.materials.new(mat_name)
+    mat.use_nodes = True
+    bsdf = next((n for n in mat.node_tree.nodes if n.type == "BSDF_PRINCIPLED"), None)
+    if bsdf is None:
+        raise RuntimeError(f"Material '{mat.name}' has no Principled BSDF node")
+
+    if color is not None:
+        _set_input(bsdf, ["Base Color"], color)
+        mat.diffuse_color = color  # viewport (solid mode) color
+        if color[3] < 1.0:
+            _set_input(bsdf, ["Alpha"], color[3])
+    for key, inputs in (("metallic", ["Metallic"]), ("roughness", ["Roughness"])):
+        if params.get(key) is not None:
+            v = min(max(float(params[key]), 0.0), 1.0)
+            _set_input(bsdf, inputs, v)
+            setattr(mat, key, v)
+    if emission is not None:
+        _set_input(bsdf, ["Emission Color", "Emission"], emission)  # 4.x / 3.x
+        _set_input(bsdf, ["Emission Strength"], float(params.get("emission_strength", 1.0)))
+    elif params.get("emission_strength") is not None:
+        _set_input(bsdf, ["Emission Strength"], float(params["emission_strength"]))
+
+    if o.data.materials:
+        o.data.materials[0] = mat
+    else:
+        o.data.materials.append(mat)
+    return {"object": o.name, "material": mat.name}
+
+
+LIGHT_TYPES = ("POINT", "SUN", "SPOT", "AREA")
+
+
+def cmd_add_light(params):
+    kind = (params.get("type") or "POINT").upper()
+    if kind not in LIGHT_TYPES:
+        raise ValueError(f"Unknown light type '{kind}'. Use one of: {', '.join(LIGHT_TYPES)}")
+    name = params.get("name") or kind.title() + "Light"
+    data = bpy.data.lights.new(name, type=kind)
+    default_energy = 3.0 if kind == "SUN" else 1000.0
+    data.energy = float(params.get("energy", default_energy))
+    color = _color(params.get("color"), "color")
+    if color is not None:
+        data.color = color[:3]
+    if params.get("size") is not None:
+        if kind == "AREA":
+            data.size = float(params["size"])
+        elif kind in ("POINT", "SPOT"):
+            data.shadow_soft_size = float(params["size"])
+        else:
+            data.angle = math.radians(float(params["size"]))
+    o = bpy.data.objects.new(name, data)
+    _active_collection().objects.link(o)
+    o.location = _vec3(params.get("location"), "location", (0.0, 0.0, 5.0))
+    o.rotation_euler = _radians(_vec3(params.get("rotation"), "rotation", (0.0, 0.0, 0.0)))
+    if params.get("look_at") is not None:
+        _aim(o, _vec3(params["look_at"], "look_at"))
+    return _summary(o)
+
+
+def _aim(o, target):
+    direction = Vector(target) - o.location
+    if direction.length == 0:
+        raise ValueError("'look_at' point is the same as the object's location")
+    o.rotation_mode = "XYZ"
+    o.rotation_euler = direction.to_track_quat("-Z", "Y").to_euler()
+
+
+def cmd_set_camera(params):
+    name = params.get("name") or "Camera"
+    o = bpy.data.objects.get(name)
+    if o is None:
+        o = bpy.data.objects.new(name, bpy.data.cameras.new(name))
+        _active_collection().objects.link(o)
+    elif o.type != "CAMERA":
+        raise ValueError(f"Object '{name}' exists but is a {o.type}, not a camera")
+
+    loc = _vec3(params.get("location"), "location")
+    if loc is not None:
+        o.location = loc
+    rot = _vec3(params.get("rotation"), "rotation")
+    if rot is not None:
+        o.rotation_mode = "XYZ"
+        o.rotation_euler = _radians(rot)
+    target = params.get("look_at")
+    if isinstance(target, str):
+        _aim(o, _get_object(target).matrix_world.translation)
+    elif target is not None:
+        _aim(o, _vec3(target, "look_at"))
+    if params.get("lens") is not None:
+        o.data.lens = float(params["lens"])
+    if params.get("make_active", True):
+        bpy.context.scene.camera = o
+    info = _summary(o)
+    info["lens"] = o.data.lens
+    info["active"] = bpy.context.scene.camera == o
+    return info
+
+
+def cmd_delete_object(params):
+    o = _get_object(params.get("name"))
+    name = o.name
+    bpy.data.objects.remove(o, do_unlink=True)
+    return {"deleted": name}
+
+
+# ---------------------------------------------------------------- undo
+
+def _undo_push(message):
+    """Add an undo step so one Ctrl+Z (or the undo tool) reverts one MCP action."""
+    if bpy.app.background:
+        return  # no undo stack without a UI
+    try:
+        with _ui_context():
+            bpy.ops.ed.undo_push(message=message[:60])
+    except Exception as e:  # never fail the command because of undo
+        print(f"[Blender MCP] undo_push failed: {e}")
+
+
+def cmd_undo(params):
+    if bpy.app.background:
+        raise RuntimeError("Undo is not available when Blender runs without a UI")
+    steps = int(params.get("steps", 1))
+    if not 1 <= steps <= 50:
+        raise ValueError("'steps' must be between 1 and 50")
+    done = 0
+    with _ui_context():
+        for _ in range(steps):
+            if not bpy.ops.ed.undo.poll():
+                break
+            bpy.ops.ed.undo()
+            done += 1
+    return {"undone_steps": done}
+
+
 COMMANDS = {
     "ping": lambda p: {"pong": True, "blender": bpy.app.version_string},
     "get_scene_info": cmd_get_scene_info,
@@ -138,7 +411,18 @@ COMMANDS = {
     "execute_code": cmd_execute_code,
     "get_viewport_screenshot": cmd_get_viewport_screenshot,
     "render": cmd_render,
+    "create_primitive": cmd_create_primitive,
+    "set_transform": cmd_set_transform,
+    "set_material": cmd_set_material,
+    "add_light": cmd_add_light,
+    "set_camera": cmd_set_camera,
+    "delete_object": cmd_delete_object,
+    "undo": cmd_undo,
 }
+
+# Commands that change the scene get their own undo step.
+MUTATING = {"execute_code", "create_primitive", "set_transform", "set_material",
+            "add_light", "set_camera", "delete_object"}
 
 
 def _process_queue():
@@ -158,6 +442,9 @@ def _process_queue():
                 "message": f"{type(e).__name__}: {e}",
                 "traceback": traceback.format_exc(),
             }
+        if req.get("type") in MUTATING:
+            # Also after errors: failed code may have changed the scene partway.
+            _undo_push(f"MCP: {req.get('type')}")
         done.set()
     return 0.05  # run again in 50 ms
 

@@ -21,7 +21,7 @@ Claude  ──stdio──▶  server.py  ──TCP 127.0.0.1:9876──▶  Blen
 
 ## Requirements
 
-- Blender 3.0 or newer (tested with Blender 4.5 LTS on an Intel Mac)
+- Blender 3.2 or newer (tested with Blender 4.5 LTS on an Intel Mac)
 - Python 3.8 or newer (`/usr/local/bin/python3` or any `python3`)
 - Claude Code or the Claude Desktop app
 
@@ -92,7 +92,18 @@ Then restart Claude Desktop.
 | `get_object_info` | Shows an object's transform, dimensions, materials, modifiers, and mesh stats. |
 | `execute_blender_code` | Runs Python inside Blender (`bpy` is already imported). Use `print()` to return output. |
 | `get_viewport_screenshot` | Returns a PNG of the 3D viewport (`max_size` defaults to 1024 px). |
-| `render_image` | Renders with the active camera and returns the image. |
+| `render_image` | Renders with the active camera and returns the image. A `filepath` must be a `.png` inside this project folder or the system temp folder. |
+| `create_primitive` | Adds a cube, plane, UV sphere, ico sphere, cylinder, cone, torus, or monkey. |
+| `set_transform` | Sets an object's location, rotation, and scale. |
+| `set_material` | Creates or updates a material (color, metallic, roughness, emission) and assigns it. |
+| `add_light` | Adds a point, sun, spot, or area light, optionally aimed at a point. |
+| `set_camera` | Creates or moves a camera, aims it at a point or object, and makes it the scene camera. |
+| `delete_object` | Deletes an object by name. |
+| `undo` | Undoes the last step or steps. Each change Claude makes is one undo step. |
+
+Rotations are in degrees. The typed tools check their inputs, so prefer them over
+`execute_blender_code` for simple changes. Every change Claude makes is added to
+Blender's undo history, so you can also press **Ctrl+Z** (**⌘Z**) to revert it.
 
 ## Configuration
 

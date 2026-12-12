@@ -8,10 +8,19 @@ import json
 import os
 import socket
 import sys
+import tempfile
 
 BLENDER_HOST = os.environ.get("BLENDER_HOST", "127.0.0.1")
 BLENDER_PORT = int(os.environ.get("BLENDER_PORT", "9876"))
-SERVER_INFO = {"name": "blender-mcp-local", "version": "1.0.0"}
+SERVER_INFO = {"name": "blender-mcp-local", "version": "1.1.0"}
+
+# Renders may only be written inside these folders (see CLAUDE.md, section 4).
+PROJECT_DIR = os.path.dirname(os.path.realpath(__file__))
+OUTPUT_DIRS = [PROJECT_DIR, os.path.realpath(tempfile.gettempdir())]
+
+VEC3 = {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3}
+COLOR = {"type": "array", "items": {"type": "number", "minimum": 0, "maximum": 1},
+         "minItems": 3, "maxItems": 4, "description": "[r, g, b] or [r, g, b, a], each 0-1"}
 
 TOOLS = [
     {
@@ -51,10 +60,132 @@ TOOLS = [
         "description": "Render the current scene with the active camera and return the image.",
         "inputSchema": {
             "type": "object",
-            "properties": {"filepath": {"type": "string", "description": "Optional output .png path"}},
+            "properties": {"filepath": {
+                "type": "string",
+                "description": "Optional output .png path. Must be inside the project folder or the "
+                               "system temp folder; relative paths are relative to the project folder."}},
+        },
+    },
+    {
+        "name": "create_primitive",
+        "description": "Add a mesh primitive. Prefer this over execute_blender_code for simple shapes. "
+                       "Rotation is in degrees.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "type": {"type": "string", "enum": ["cube", "plane", "uv_sphere", "ico_sphere",
+                                                    "cylinder", "cone", "torus", "monkey"]},
+                "name": {"type": "string"},
+                "size": {"type": "number", "description": "Overall size (diameter for round shapes). Default 2"},
+                "location": {**VEC3, "description": "[x, y, z]. Default [0, 0, 0]"},
+                "rotation": {**VEC3, "description": "[x, y, z] in degrees"},
+                "scale": {**VEC3, "description": "[x, y, z]. Default [1, 1, 1]"},
+                "smooth": {"type": "boolean", "description": "Shade smooth"},
+            },
+            "required": ["type"],
+        },
+    },
+    {
+        "name": "set_transform",
+        "description": "Set an object's location, rotation (degrees) and/or scale.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string", "description": "Object name"},
+                "location": VEC3,
+                "rotation": {**VEC3, "description": "[x, y, z] in degrees"},
+                "scale": VEC3,
+            },
+            "required": ["name"],
+        },
+    },
+    {
+        "name": "set_material",
+        "description": "Create or update a Principled BSDF material and assign it to an object's first slot.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string", "description": "Object name"},
+                "material": {"type": "string", "description": "Material name. Reused if it exists. "
+                                                              "Default '<object>_Material'"},
+                "color": COLOR,
+                "metallic": {"type": "number", "minimum": 0, "maximum": 1},
+                "roughness": {"type": "number", "minimum": 0, "maximum": 1},
+                "emission_color": COLOR,
+                "emission_strength": {"type": "number", "minimum": 0},
+            },
+            "required": ["name"],
+        },
+    },
+    {
+        "name": "add_light",
+        "description": "Add a light. Energy is in watts (sun: strength). Rotation is in degrees.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "type": {"type": "string", "enum": ["POINT", "SUN", "SPOT", "AREA"]},
+                "name": {"type": "string"},
+                "location": {**VEC3, "description": "[x, y, z]. Default [0, 0, 5]"},
+                "rotation": {**VEC3, "description": "[x, y, z] in degrees"},
+                "look_at": {**VEC3, "description": "Point the light at [x, y, z] (overrides rotation)"},
+                "energy": {"type": "number", "description": "Default 1000 W (sun: 3)"},
+                "color": COLOR,
+                "size": {"type": "number", "description": "Area: size in m. Point/spot: radius. "
+                                                          "Sun: angle in degrees"},
+            },
+        },
+    },
+    {
+        "name": "set_camera",
+        "description": "Create or update a camera, aim it, and make it the scene camera.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string", "description": "Camera name. Default 'Camera'; created if missing"},
+                "location": VEC3,
+                "rotation": {**VEC3, "description": "[x, y, z] in degrees"},
+                "look_at": {"description": "Object name or [x, y, z] point to aim at (overrides rotation)",
+                            "anyOf": [{"type": "string"}, VEC3]},
+                "lens": {"type": "number", "description": "Focal length in mm"},
+                "make_active": {"type": "boolean", "description": "Make it the scene camera. Default true"},
+            },
+        },
+    },
+    {
+        "name": "delete_object",
+        "description": "Delete one object by name.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"name": {"type": "string"}},
+            "required": ["name"],
+        },
+    },
+    {
+        "name": "undo",
+        "description": "Undo the last step(s) in Blender. Each MCP change is one step.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"steps": {"type": "integer", "minimum": 1, "maximum": 50,
+                                     "description": "Default 1"}},
         },
     },
 ]
+
+# Tools forwarded as-is to the add-on command of the same name; result returned as JSON.
+TYPED_TOOLS = {"create_primitive", "set_transform", "set_material", "add_light",
+               "set_camera", "delete_object", "undo"}
+
+
+def check_output_path(path):
+    """Return an absolute, allowed .png path, or raise ValueError."""
+    if not path.lower().endswith(".png"):
+        raise ValueError("filepath must end with .png")
+    full = os.path.realpath(os.path.join(PROJECT_DIR, os.path.expanduser(path)))
+    for root in OUTPUT_DIRS:
+        if os.path.commonpath([full, root]) == root:
+            return full
+    raise ValueError(f"filepath must be inside the project folder ({PROJECT_DIR}) "
+                     f"or the temp folder ({OUTPUT_DIRS[1]})")
 
 
 def call_blender(cmd_type, params=None, timeout=600):
@@ -94,8 +225,11 @@ def run_tool(name, args):
         r = call_blender("get_viewport_screenshot", {"max_size": args.get("max_size", 1024)})
         return [image_from_file(r["filepath"])]
     if name == "render_image":
-        r = call_blender("render", {"filepath": args.get("filepath")})
+        path = args.get("filepath")
+        r = call_blender("render", {"filepath": check_output_path(path) if path else None})
         return [text(f"Rendered to {r['filepath']}"), image_from_file(r["filepath"])]
+    if name in TYPED_TOOLS:
+        return [text(json.dumps(call_blender(name, args), indent=2))]
     raise ValueError(f"Unknown tool: {name}")
 
 
