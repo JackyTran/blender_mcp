@@ -22,6 +22,11 @@ VEC3 = {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems":
 COLOR = {"type": "array", "items": {"type": "number", "minimum": 0, "maximum": 1},
          "minItems": 3, "maxItems": 4, "description": "[r, g, b] or [r, g, b, a], each 0-1"}
 
+MODEL_EXTS = (".glb", ".gltf", ".fbx", ".obj", ".usd", ".usda", ".usdc", ".usdz")
+MODEL_PATH = {"type": "string",
+              "description": "File path inside the project folder (relative paths are relative to it). "
+                             "Format from the extension: .glb/.gltf, .fbx, .obj, .usd/.usda/.usdc/.usdz"}
+
 TOOLS = [
     {
         "name": "get_scene_info",
@@ -176,6 +181,31 @@ TOOLS = [
         },
     },
     {
+        "name": "import_model",
+        "description": "Import a glTF, FBX, OBJ or USD file from the project folder into the scene.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"filepath": MODEL_PATH},
+            "required": ["filepath"],
+        },
+    },
+    {
+        "name": "export_model",
+        "description": "Export the scene, the selection, or named objects to a glTF, FBX, OBJ or USD file "
+                       "in the project folder. Overwrites an existing file.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "filepath": MODEL_PATH,
+                "objects": {"type": "array", "items": {"type": "string"}, "minItems": 1,
+                            "description": "Export only these objects (the selection is restored afterwards)"},
+                "selected_only": {"type": "boolean", "description": "Export only the selected objects. "
+                                                                    "Default false (whole scene)"},
+            },
+            "required": ["filepath"],
+        },
+    },
+    {
         "name": "undo",
         "description": "Undo the last step(s) in Blender. Each MCP change is one step.",
         "inputSchema": {
@@ -191,16 +221,27 @@ TYPED_TOOLS = {"create_primitive", "set_transform", "set_material", "add_light",
                "set_camera", "delete_object", "undo"}
 
 
-def check_output_path(path):
-    """Return an absolute, allowed .png path, or raise ValueError."""
-    if not path.lower().endswith(".png"):
-        raise ValueError("filepath must end with .png")
+def resolve_path(path, roots, exts):
+    """Return the absolute path if it has an allowed extension and lies inside one of roots."""
+    if not isinstance(path, str) or not path.strip():
+        raise ValueError("filepath is required")
+    if not path.lower().endswith(exts):
+        raise ValueError(f"filepath must end with {' or '.join(exts)}")
     full = os.path.realpath(os.path.join(PROJECT_DIR, os.path.expanduser(path)))
-    for root in OUTPUT_DIRS:
+    for root in roots:
         if os.path.commonpath([full, root]) == root:
             return full
-    raise ValueError(f"filepath must be inside the project folder ({PROJECT_DIR}) "
-                     f"or the temp folder ({OUTPUT_DIRS[1]})")
+    raise ValueError("filepath must be inside " + " or ".join(roots))
+
+
+def check_output_path(path):
+    """Renders: project folder or temp folder, .png only."""
+    return resolve_path(path, OUTPUT_DIRS, (".png",))
+
+
+def check_model_path(path):
+    """Model import/export: project folder only."""
+    return resolve_path(path, [PROJECT_DIR], MODEL_EXTS)
 
 
 def call_blender(cmd_type, params=None, timeout=600):
@@ -263,6 +304,9 @@ def run_tool(name, args):
         path = args.get("filepath")
         r = call_blender("render", {"filepath": check_output_path(path) if path else None})
         return [text(f"Rendered to {r['filepath']}"), image_from_file(r["filepath"])]
+    if name in ("import_model", "export_model"):
+        params = dict(args, filepath=check_model_path(args.get("filepath")))
+        return [text(json.dumps(call_blender(name, params), indent=2))]
     if name in TYPED_TOOLS:
         return [text(json.dumps(call_blender(name, args), indent=2))]
     raise ValueError(f"Unknown tool: {name}")

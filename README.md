@@ -99,6 +99,8 @@ Then restart Claude Desktop.
 | `add_light` | Adds a point, sun, spot, or area light, optionally aimed at a point. |
 | `set_camera` | Creates or moves a camera, aims it at a point or object, and makes it the scene camera. |
 | `delete_object` | Deletes an object by name. |
+| `import_model` | Imports a glTF (`.glb`/`.gltf`), FBX, OBJ, or USD (`.usd`/`.usda`/`.usdc`/`.usdz`) file from this project folder. |
+| `export_model` | Exports the whole scene, the selection, or named objects to one of those formats, inside this project folder only. |
 | `undo` | Undoes the last step or steps. Each change Claude makes is one undo step. |
 
 Rotations are in degrees. The typed tools check their inputs, so prefer them over

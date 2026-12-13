@@ -435,6 +435,104 @@ def cmd_delete_object(params):
     return {"deleted": name}
 
 
+# ---------------------------------------------------------------- import / export
+# The MCP server checks that paths are inside the project folder before sending them.
+
+MODEL_FORMATS = {
+    "gltf": (".glb", ".gltf"),
+    "fbx": (".fbx",),
+    "obj": (".obj",),
+    "usd": (".usd", ".usda", ".usdc", ".usdz"),
+}
+
+def _model_format(path):
+    ext = os.path.splitext(path)[1].lower()
+    for fmt, exts in MODEL_FORMATS.items():
+        if ext in exts:
+            return fmt, ext
+    allowed = ", ".join(e for exts in MODEL_FORMATS.values() for e in exts)
+    raise ValueError(f"Unsupported file type '{ext}'. Use one of: {allowed}")
+
+
+IMPORTERS = {
+    "gltf": lambda path: bpy.ops.import_scene.gltf(filepath=path),
+    "fbx": lambda path: bpy.ops.import_scene.fbx(filepath=path),
+    "obj": lambda path: bpy.ops.wm.obj_import(filepath=path),
+    "usd": lambda path: bpy.ops.wm.usd_import(filepath=path),
+}
+
+EXPORTERS = {
+    "gltf": lambda path, ext, sel: bpy.ops.export_scene.gltf(
+        filepath=path, use_selection=sel,
+        export_format="GLB" if ext == ".glb" else "GLTF_SEPARATE"),
+    "fbx": lambda path, ext, sel: bpy.ops.export_scene.fbx(filepath=path, use_selection=sel),
+    "obj": lambda path, ext, sel: bpy.ops.wm.obj_export(filepath=path, export_selected_objects=sel),
+    "usd": lambda path, ext, sel: bpy.ops.wm.usd_export(filepath=path, selected_objects_only=sel),
+}
+
+
+def _run_io(fn):
+    try:
+        with _ui_context():
+            if bpy.context.object and bpy.context.object.mode != "OBJECT":
+                bpy.ops.object.mode_set(mode="OBJECT")
+            result = fn()
+    except AttributeError as e:
+        raise RuntimeError(f"This format's add-on is not available in Blender: {e}") from e
+    if "FINISHED" not in result:
+        raise RuntimeError(f"Blender did not finish the operation ({', '.join(result)})")
+
+
+def cmd_import_model(params):
+    path = params.get("filepath") or ""
+    fmt, _ = _model_format(path)
+    if not os.path.isfile(path):
+        raise ValueError(f"File not found: {path}")
+    before = set(bpy.data.objects)
+    _run_io(lambda: IMPORTERS[fmt](path))
+    new = [o for o in bpy.data.objects if o not in before]
+    return {"filepath": path, "format": fmt, "imported_count": len(new),
+            "objects": [{"name": o.name, "type": o.type} for o in new[:200]]}
+
+
+def cmd_export_model(params):
+    path = params.get("filepath") or ""
+    fmt, ext = _model_format(path)
+    names = params.get("objects")
+    if names is not None and (not isinstance(names, list) or not names):
+        raise ValueError("'objects' must be a non-empty list of object names")
+    selected_only = bool(params.get("selected_only")) or names is not None
+
+    view_layer = bpy.context.view_layer
+    old_selected = [o for o in view_layer.objects if o.select_get()]
+    old_active = view_layer.objects.active
+    if names is not None:
+        targets = [_get_object(n) for n in names]
+        for o in view_layer.objects:
+            o.select_set(False)
+        for o in targets:
+            if o.name not in view_layer.objects:
+                raise ValueError(f"Object '{o.name}' is not in the current view layer")
+            o.select_set(True)
+        view_layer.objects.active = targets[0]
+    elif selected_only and not old_selected:
+        raise ValueError("Nothing is selected. Select objects or pass 'objects'")
+    exported = [o.name for o in view_layer.objects if o.select_get()] if selected_only \
+        else [o.name for o in bpy.context.scene.objects]
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        _run_io(lambda: EXPORTERS[fmt](path, ext, selected_only))
+    finally:
+        if names is not None:  # put the user's selection back
+            for o in view_layer.objects:
+                o.select_set(o in old_selected)
+            view_layer.objects.active = old_active
+    if not os.path.isfile(path):
+        raise RuntimeError(f"Export finished but no file was written at {path}")
+    return {"filepath": path, "format": fmt, "bytes": os.path.getsize(path),
+            "object_count": len(exported), "objects": exported[:200]}
+
+
 # ---------------------------------------------------------------- undo
 
 def _undo_push(message):
@@ -478,11 +576,13 @@ COMMANDS = {
     "set_camera": cmd_set_camera,
     "delete_object": cmd_delete_object,
     "undo": cmd_undo,
+    "import_model": cmd_import_model,
+    "export_model": cmd_export_model,
 }
 
 # Commands that change the scene get their own undo step.
 MUTATING = {"execute_code", "create_primitive", "set_transform", "set_material",
-            "add_light", "set_camera", "delete_object"}
+            "add_light", "set_camera", "delete_object", "import_model"}
 
 
 def _process_queue():
