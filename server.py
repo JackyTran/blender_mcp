@@ -25,8 +25,23 @@ COLOR = {"type": "array", "items": {"type": "number", "minimum": 0, "maximum": 1
 TOOLS = [
     {
         "name": "get_scene_info",
-        "description": "Get an overview of the current Blender scene: objects, materials, render engine, frame range.",
-        "inputSchema": {"type": "object", "properties": {}},
+        "description": "Get an overview of the current Blender scene: objects, collections, materials, render "
+                       "engine, frame range. Objects come in pages: if 'next_offset' is set, call again with "
+                       "that offset. Filter by type, collection or name to narrow large scenes.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "offset": {"type": "integer", "minimum": 0, "description": "Skip this many objects. Default 0"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 500,
+                          "description": "Objects per page. Default 100"},
+                "type": {"type": "string", "description": "Only this object type, e.g. MESH, LIGHT, CAMERA, "
+                                                         "EMPTY, CURVE"},
+                "collection": {"type": "string", "description": "Only objects in this collection "
+                                                               "(including its child collections)"},
+                "name_contains": {"type": "string", "description": "Only objects whose name contains this "
+                                                                  "text (case-insensitive)"},
+            },
+        },
     },
     {
         "name": "get_object_info",
@@ -200,8 +215,23 @@ def call_blender(cmd_type, params=None, timeout=600):
             buf += chunk
     resp = json.loads(buf.decode())
     if resp.get("status") != "ok":
-        raise RuntimeError(resp.get("message", "Unknown error") + "\n" + resp.get("traceback", ""))
+        parts = [resp.get("message", "Unknown error")]
+        if resp.get("stdout"):
+            parts.append("Output before the error:\n" + resp["stdout"].rstrip())
+        if resp.get("traceback"):
+            parts.append(resp["traceback"].rstrip())
+        raise RuntimeError("\n\n".join(parts))
     return resp["result"]
+
+
+def remove_temp_file(path):
+    """Delete a per-call temp image once it has been sent (only inside the temp folder)."""
+    full = os.path.realpath(path)
+    if os.path.commonpath([full, OUTPUT_DIRS[1]]) == OUTPUT_DIRS[1]:
+        try:
+            os.remove(full)
+        except OSError:
+            pass
 
 
 def text(t):
@@ -215,7 +245,9 @@ def image_from_file(path):
 
 def run_tool(name, args):
     if name == "get_scene_info":
-        return [text(json.dumps(call_blender("get_scene_info"), indent=2))]
+        keys = ("offset", "limit", "type", "collection", "name_contains")
+        params = {k: args[k] for k in keys if args.get(k) is not None}
+        return [text(json.dumps(call_blender("get_scene_info", params), indent=2))]
     if name == "get_object_info":
         return [text(json.dumps(call_blender("get_object_info", {"name": args["name"]}), indent=2))]
     if name == "execute_blender_code":
@@ -223,7 +255,10 @@ def run_tool(name, args):
         return [text(r["stdout"] or "Code executed successfully (no output).")]
     if name == "get_viewport_screenshot":
         r = call_blender("get_viewport_screenshot", {"max_size": args.get("max_size", 1024)})
-        return [image_from_file(r["filepath"])]
+        try:
+            return [image_from_file(r["filepath"])]
+        finally:
+            remove_temp_file(r["filepath"])
     if name == "render_image":
         path = args.get("filepath")
         r = call_blender("render", {"filepath": check_output_path(path) if path else None})

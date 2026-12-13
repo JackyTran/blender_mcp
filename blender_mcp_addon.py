@@ -31,23 +31,57 @@ _requests = queue.Queue()
 # ---------------------------------------------------------------- commands
 # All of these run on Blender's main thread (via a timer), so bpy is safe.
 
+SCENE_PAGE_MAX = 500
+
+
 def cmd_get_scene_info(params):
     scene = bpy.context.scene
-    objs = []
-    for o in scene.objects[:100]:
-        objs.append({
-            "name": o.name,
-            "type": o.type,
-            "location": [round(v, 4) for v in o.location],
-            "visible": o.visible_get(),
-        })
+    offset = int(params.get("offset", 0))
+    limit = int(params.get("limit", 100))
+    if offset < 0:
+        raise ValueError("'offset' must be 0 or more")
+    if not 1 <= limit <= SCENE_PAGE_MAX:
+        raise ValueError(f"'limit' must be between 1 and {SCENE_PAGE_MAX}")
+
+    objects = list(scene.objects)
+    obj_type = params.get("type")
+    if obj_type:
+        obj_type = obj_type.upper()
+        objects = [o for o in objects if o.type == obj_type]
+    coll_name = params.get("collection")
+    if coll_name:
+        coll = bpy.data.collections.get(coll_name)
+        if coll is None and coll_name == scene.collection.name:
+            coll = scene.collection
+        if coll is None:
+            raise ValueError(f"Collection not found: {coll_name}")
+        in_coll = set(o.name for o in coll.all_objects)
+        objects = [o for o in objects if o.name in in_coll]
+    name_filter = (params.get("name_contains") or "").lower()
+    if name_filter:
+        objects = [o for o in objects if name_filter in o.name.lower()]
+
+    page = objects[offset:offset + limit]
+    end = offset + len(page)
     return {
         "scene": scene.name,
         "frame": scene.frame_current,
         "frame_range": [scene.frame_start, scene.frame_end],
         "render_engine": scene.render.engine,
         "object_count": len(scene.objects),
-        "objects": objs,
+        "matching_count": len(objects),
+        "offset": offset,
+        "returned": len(page),
+        "next_offset": end if end < len(objects) else None,
+        "objects": [{
+            "name": o.name,
+            "type": o.type,
+            "location": [round(v, 4) for v in o.location],
+            "visible": o.visible_get(),
+            "collections": [c.name for c in o.users_collection],
+        } for o in page],
+        "collections": [c.name for c in bpy.data.collections][:100],
+        "material_count": len(bpy.data.materials),
         "materials": [m.name for m in bpy.data.materials][:100],
         "active_object": bpy.context.view_layer.objects.active.name
         if bpy.context.view_layer.objects.active else None,
@@ -81,13 +115,37 @@ def cmd_get_object_info(params):
     return info
 
 
+class CodeError(Exception):
+    """User code failed; carries what it printed before the failure."""
+
+    def __init__(self, message, output, tb):
+        super().__init__(message)
+        self.output = output
+        self.code_traceback = tb
+
+
 def cmd_execute_code(params):
     code = params.get("code", "")
     buf = io.StringIO()
     ns = {"bpy": bpy, "__name__": "__mcp__"}
-    with contextlib.redirect_stdout(buf):
-        exec(code, ns)
+    try:
+        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+            exec(compile(code, "<mcp_code>", "exec"), ns)
+    except Exception as e:
+        # Keep only the frames from the user's code, not this add-on's.
+        tb = traceback.TracebackException.from_exception(e)
+        tb.stack = traceback.StackSummary.from_list(
+            [f for f in tb.stack if f.filename == "<mcp_code>"])
+        raise CodeError(f"{type(e).__name__}: {e}", buf.getvalue(),
+                        "".join(tb.format())) from e
     return {"stdout": buf.getvalue()}
+
+
+def _unique_temp_png(prefix):
+    """New, empty temp file, so concurrent clients never share an image file."""
+    fd, path = tempfile.mkstemp(prefix=prefix, suffix=".png")
+    os.close(fd)
+    return path
 
 
 def _find_view3d():
@@ -103,7 +161,7 @@ def cmd_get_viewport_screenshot(params):
     window, area = _find_view3d()
     if area is None:
         raise RuntimeError("No 3D Viewport found in the current Blender layout")
-    path = os.path.join(tempfile.gettempdir(), "blender_mcp_screenshot.png")
+    path = _unique_temp_png("blender_mcp_screenshot_")
     with bpy.context.temp_override(window=window, area=area):
         bpy.ops.screen.screenshot_area(filepath=path)
     img = bpy.data.images.load(path, check_existing=False)
@@ -122,15 +180,17 @@ def cmd_get_viewport_screenshot(params):
 
 
 def cmd_render(params):
-    path = params.get("filepath") or os.path.join(
-        tempfile.gettempdir(), "blender_mcp_render.png")
+    path = params.get("filepath") or _unique_temp_png("blender_mcp_render_")
     scene = bpy.context.scene
-    old = scene.render.filepath
+    settings = scene.render.image_settings
+    old_path, old_format = scene.render.filepath, settings.file_format
     scene.render.filepath = path
+    settings.file_format = "PNG"  # else Blender may write path + ".jpg" etc.
     try:
         bpy.ops.render.render(write_still=True)
     finally:
-        scene.render.filepath = old
+        scene.render.filepath = old_path
+        settings.file_format = old_format
     return {"filepath": path}
 
 
@@ -436,6 +496,13 @@ def _process_queue():
             if fn is None:
                 raise ValueError(f"Unknown command: {req.get('type')}")
             holder["response"] = {"status": "ok", "result": fn(req.get("params") or {})}
+        except CodeError as e:
+            holder["response"] = {
+                "status": "error",
+                "message": str(e),
+                "stdout": e.output,
+                "traceback": e.code_traceback,
+            }
         except Exception as e:
             holder["response"] = {
                 "status": "error",

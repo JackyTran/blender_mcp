@@ -88,9 +88,9 @@ Then restart Claude Desktop.
 
 | Tool | Description |
 |------|-------------|
-| `get_scene_info` | Lists objects, materials, render engine, frame range, and active object. |
+| `get_scene_info` | Lists objects, collections, materials, render engine, frame range, and active object. Objects come 100 per page (`offset`, `limit` up to 500) and can be filtered by `type`, `collection`, or `name_contains`. |
 | `get_object_info` | Shows an object's transform, dimensions, materials, modifiers, and mesh stats. |
-| `execute_blender_code` | Runs Python inside Blender (`bpy` is already imported). Use `print()` to return output. |
+| `execute_blender_code` | Runs Python inside Blender (`bpy` is already imported). Use `print()` to return output. If the code fails, the error includes what it printed before the failure and the traceback. |
 | `get_viewport_screenshot` | Returns a PNG of the 3D viewport (`max_size` defaults to 1024 px). |
 | `render_image` | Renders with the active camera and returns the image. A `filepath` must be a `.png` inside this project folder or the system temp folder. |
 | `create_primitive` | Adds a cube, plane, UV sphere, ico sphere, cylinder, cone, torus, or monkey. |
