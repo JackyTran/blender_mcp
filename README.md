@@ -101,6 +101,9 @@ Then restart Claude Desktop.
 | `delete_object` | Deletes an object by name. |
 | `import_model` | Imports a glTF (`.glb`/`.gltf`), FBX, OBJ, or USD (`.usd`/`.usda`/`.usdc`/`.usdz`) file from this project folder. |
 | `export_model` | Exports the whole scene, the selection, or named objects to one of those formats, inside this project folder only. |
+| `set_keyframe` | Keys an object's location, rotation, and/or scale at a frame, optionally setting the values and interpolation (constant, linear, Bézier). |
+| `set_frame_range` | Sets the start and end frame, frames per second, and current frame. |
+| `render_animation_preview` | Renders up to 16 evenly spaced frames (fast Workbench by default) and returns them as one contact-sheet image. |
 | `undo` | Undoes the last step or steps. Each change Claude makes is one undo step. |
 
 Rotations are in degrees. The typed tools check their inputs, so prefer them over

@@ -206,6 +206,61 @@ TOOLS = [
         },
     },
     {
+        "name": "set_keyframe",
+        "description": "Insert a keyframe on an object at a frame. Optionally set location, rotation (degrees) "
+                       "or scale first; those are the channels keyed. With no values, keys the current "
+                       "location, rotation and scale (or the channels in 'keys').",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string", "description": "Object name"},
+                "frame": {"type": "integer", "minimum": 0},
+                "location": VEC3,
+                "rotation": {**VEC3, "description": "[x, y, z] in degrees"},
+                "scale": VEC3,
+                "keys": {"type": "array", "items": {"type": "string", "enum": ["location", "rotation", "scale"]},
+                         "description": "Channels to key. Default: the ones given values, else all three"},
+                "interpolation": {"type": "string", "enum": ["CONSTANT", "LINEAR", "BEZIER"],
+                                  "description": "Interpolation from this keyframe on. Default: Blender's"},
+            },
+            "required": ["name", "frame"],
+        },
+    },
+    {
+        "name": "set_frame_range",
+        "description": "Set the scene's start and end frame, frames per second, and/or current frame.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "start": {"type": "integer", "minimum": 0},
+                "end": {"type": "integer", "minimum": 0},
+                "fps": {"type": "integer", "minimum": 1, "maximum": 240},
+                "current": {"type": "integer", "minimum": 0, "description": "Jump to this frame"},
+            },
+        },
+    },
+    {
+        "name": "render_animation_preview",
+        "description": "Render evenly spaced frames of the animation with the active camera and return them "
+                       "as one contact-sheet image (left to right, top to bottom). Fast Workbench render "
+                       "by default.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "start": {"type": "integer", "minimum": 0, "description": "Default: scene start"},
+                "end": {"type": "integer", "minimum": 0, "description": "Default: scene end"},
+                "frames": {"type": "integer", "minimum": 1, "maximum": 16, "description": "Default 6"},
+                "columns": {"type": "integer", "minimum": 1, "description": "Default: about square"},
+                "max_size": {"type": "integer", "minimum": 128, "maximum": 2048,
+                             "description": "Max sheet width/height in px. Default 1024"},
+                "fast": {"type": "boolean", "description": "Use Workbench (fast). false = scene's own "
+                                                          "render engine. Default true"},
+                "filepath": {"type": "string", "description": "Optional .png path to keep the sheet. Must be "
+                                                             "inside the project folder or the temp folder"},
+            },
+        },
+    },
+    {
         "name": "undo",
         "description": "Undo the last step(s) in Blender. Each MCP change is one step.",
         "inputSchema": {
@@ -218,7 +273,7 @@ TOOLS = [
 
 # Tools forwarded as-is to the add-on command of the same name; result returned as JSON.
 TYPED_TOOLS = {"create_primitive", "set_transform", "set_material", "add_light",
-               "set_camera", "delete_object", "undo"}
+               "set_camera", "delete_object", "undo", "set_keyframe", "set_frame_range"}
 
 
 def resolve_path(path, roots, exts):
@@ -304,6 +359,19 @@ def run_tool(name, args):
         path = args.get("filepath")
         r = call_blender("render", {"filepath": check_output_path(path) if path else None})
         return [text(f"Rendered to {r['filepath']}"), image_from_file(r["filepath"])]
+    if name == "render_animation_preview":
+        params = dict(args)
+        if args.get("filepath"):
+            params["filepath"] = check_output_path(args["filepath"])
+        r = call_blender(name, params)
+        note = text(f"Frames {r['frames']} in a {r['columns']}x{r['rows']} grid "
+                    f"(left to right, top to bottom), engine {r['engine']}"
+                    + (f". Saved to {r['filepath']}" if args.get("filepath") else ""))
+        try:
+            return [note, image_from_file(r["filepath"])]
+        finally:
+            if not args.get("filepath"):
+                remove_temp_file(r["filepath"])
     if name in ("import_model", "export_model"):
         params = dict(args, filepath=check_model_path(args.get("filepath")))
         return [text(json.dumps(call_blender(name, params), indent=2))]

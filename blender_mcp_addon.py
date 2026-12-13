@@ -533,6 +533,205 @@ def cmd_export_model(params):
             "object_count": len(exported), "objects": exported[:200]}
 
 
+# ---------------------------------------------------------------- animation
+
+INTERPOLATIONS = ("CONSTANT", "LINEAR", "BEZIER")
+KEY_PATHS = {"location": "location", "rotation": "rotation_euler", "scale": "scale"}
+
+
+def _fcurves(o):
+    """F-curves of an object's action, for both layered (4.4+) and legacy actions."""
+    ad = o.animation_data
+    act = ad.action if ad else None
+    if act is None:
+        return []
+    if getattr(act, "layers", None):
+        curves = []
+        for layer in act.layers:
+            for strip in layer.strips:
+                bag = strip.channelbag(ad.action_slot) if ad.action_slot else None
+                if bag:
+                    curves.extend(bag.fcurves)
+        return curves
+    return list(act.fcurves)
+
+
+def _int(params, key, default=None, minimum=None):
+    v = params.get(key, default)
+    if v is None:
+        return None
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or v != int(v):
+        raise ValueError(f"'{key}' must be a whole number")
+    v = int(v)
+    if minimum is not None and v < minimum:
+        raise ValueError(f"'{key}' must be {minimum} or more")
+    return v
+
+
+def cmd_set_keyframe(params):
+    o = _get_object(params.get("name"))
+    frame = _int(params, "frame", minimum=0)
+    if frame is None:
+        raise ValueError("'frame' is required")
+    values = {
+        "location": _vec3(params.get("location"), "location"),
+        "rotation": _vec3(params.get("rotation"), "rotation"),
+        "scale": _vec3(params.get("scale"), "scale"),
+    }
+    keys = params.get("keys")
+    if keys is None:
+        keys = [k for k, v in values.items() if v is not None] or list(KEY_PATHS)
+    if not isinstance(keys, list) or not keys or any(k not in KEY_PATHS for k in keys):
+        raise ValueError(f"'keys' must be a list from: {', '.join(KEY_PATHS)}")
+    interp = params.get("interpolation")
+    if interp is not None:
+        interp = interp.upper()
+        if interp not in INTERPOLATIONS:
+            raise ValueError(f"'interpolation' must be one of: {', '.join(INTERPOLATIONS)}")
+
+    # Go to the frame first, so channels keyed without a value keep the
+    # animated value they already have there.
+    scene = bpy.context.scene
+    old_frame = scene.frame_current
+    scene.frame_set(frame)
+    try:
+        if values["location"] is not None:
+            o.location = values["location"]
+        if values["rotation"] is not None:
+            o.rotation_mode = "XYZ"
+            o.rotation_euler = _radians(values["rotation"])
+        if values["scale"] is not None:
+            o.scale = values["scale"]
+        paths = set()
+        for k in dict.fromkeys(keys):
+            o.keyframe_insert(data_path=KEY_PATHS[k], frame=frame)
+            paths.add(KEY_PATHS[k])
+    finally:
+        scene.frame_set(old_frame)
+
+    curves = [fc for fc in _fcurves(o) if fc.data_path in paths]
+    if interp is not None:
+        for fc in curves:
+            for kp in fc.keyframe_points:
+                if round(kp.co.x) == frame:
+                    kp.interpolation = interp
+    keyed = sorted({round(kp.co.x) for fc in _fcurves(o) for kp in fc.keyframe_points})
+    info = _summary(o)
+    info.update({"frame": frame, "keyed": list(dict.fromkeys(keys)), "keyframes": keyed})
+    return info
+
+
+def cmd_set_frame_range(params):
+    scene = bpy.context.scene
+    start = _int(params, "start", minimum=0)
+    end = _int(params, "end", minimum=0)
+    fps = _int(params, "fps", minimum=1)
+    current = _int(params, "current", minimum=0)
+    if start is None and end is None and fps is None and current is None:
+        raise ValueError("Give at least one of 'start', 'end', 'fps', 'current'")
+    new_start = scene.frame_start if start is None else start
+    new_end = scene.frame_end if end is None else end
+    if new_start > new_end:
+        raise ValueError(f"start ({new_start}) must not be after end ({new_end})")
+    if fps is not None and fps > 240:
+        raise ValueError("'fps' must be 240 or less")
+    # Set end first when moving the range forward, so start never passes end.
+    if new_start > scene.frame_end:
+        scene.frame_end, scene.frame_start = new_end, new_start
+    else:
+        scene.frame_start, scene.frame_end = new_start, new_end
+    if fps is not None:
+        scene.render.fps, scene.render.fps_base = fps, 1.0
+    if current is not None:
+        scene.frame_set(current)
+    return {
+        "frame_range": [scene.frame_start, scene.frame_end],
+        "fps": round(scene.render.fps / scene.render.fps_base, 3),
+        "current": scene.frame_current,
+        "duration_seconds": round((scene.frame_end - scene.frame_start + 1)
+                                  * scene.render.fps_base / scene.render.fps, 3),
+    }
+
+
+def cmd_render_animation_preview(params):
+    import numpy as np
+    scene = bpy.context.scene
+    if scene.camera is None:
+        raise RuntimeError("The scene has no active camera. Use set_camera first")
+    start = _int(params, "start", scene.frame_start, minimum=0)
+    end = _int(params, "end", scene.frame_end, minimum=0)
+    count = _int(params, "frames", 6, minimum=1)
+    if start > end:
+        raise ValueError(f"start ({start}) must not be after end ({end})")
+    if count > 16:
+        raise ValueError("'frames' must be 16 or fewer")
+    count = min(count, end - start + 1)
+    frames = [round(start + i * (end - start) / max(count - 1, 1)) for i in range(count)]
+    cols = min(count, int(params.get("columns") or math.ceil(math.sqrt(count))))
+    rows = math.ceil(count / cols)
+    max_size = min(max(int(params.get("max_size", 1024)), 128), 2048)
+
+    r = scene.render
+    aspect = (r.resolution_x * r.pixel_aspect_x) / (r.resolution_y * r.pixel_aspect_y)
+    gap = 4  # light lines between frames
+    tile_w = max(1, min((max_size - gap * (cols - 1)) // cols,
+                        int((max_size - gap * (rows - 1)) / rows * aspect)))
+    tile_h = max(1, round(tile_w / aspect))
+    full_w = r.resolution_x
+    pct = max(1, min(100, math.ceil(tile_w * 100 / full_w)))
+
+    saved = {"frame": scene.frame_current, "filepath": r.filepath, "engine": r.engine,
+             "format": r.image_settings.file_format, "pct": r.resolution_percentage}
+    sheet_w, sheet_h = cols * tile_w + gap * (cols - 1), rows * tile_h + gap * (rows - 1)
+    sheet = np.full((sheet_h, sheet_w, 4), 0.85, dtype=np.float32)
+    sheet[..., 3] = 1.0
+    tmp_files = []
+    try:
+        if params.get("fast", True):
+            r.engine = "BLENDER_WORKBENCH"
+        r.image_settings.file_format = "PNG"
+        r.resolution_percentage = pct
+        for i, f in enumerate(frames):
+            scene.frame_set(f)
+            path = _unique_temp_png("blender_mcp_frame_")
+            tmp_files.append(path)
+            r.filepath = path
+            bpy.ops.render.render(write_still=True)
+            img = bpy.data.images.load(path, check_existing=False)
+            try:
+                img.scale(tile_w, tile_h)
+                px = np.empty(tile_w * tile_h * 4, dtype=np.float32)
+                img.pixels.foreach_get(px)
+            finally:
+                bpy.data.images.remove(img)
+            row, col = divmod(i, cols)
+            y0 = (rows - 1 - row) * (tile_h + gap)  # image rows start at the bottom
+            x0 = col * (tile_w + gap)
+            sheet[y0:y0 + tile_h, x0:x0 + tile_w] = px.reshape(tile_h, tile_w, 4)
+    finally:
+        scene.frame_set(saved["frame"])
+        r.filepath, r.engine = saved["filepath"], saved["engine"]
+        r.image_settings.file_format, r.resolution_percentage = saved["format"], saved["pct"]
+        for p in tmp_files:
+            try:
+                os.remove(p)
+            except OSError:
+                pass
+
+    out = params.get("filepath") or _unique_temp_png("blender_mcp_preview_")
+    img = bpy.data.images.new("mcp_preview", sheet_w, sheet_h, alpha=True)
+    try:
+        img.pixels.foreach_set(sheet.ravel())
+        img.filepath_raw = out
+        img.file_format = "PNG"
+        img.save()
+    finally:
+        bpy.data.images.remove(img)
+    return {"filepath": out, "frames": frames, "columns": cols, "rows": rows,
+            "tile_size": [tile_w, tile_h], "engine": "BLENDER_WORKBENCH"
+            if params.get("fast", True) else saved["engine"]}
+
+
 # ---------------------------------------------------------------- undo
 
 def _undo_push(message):
@@ -578,11 +777,15 @@ COMMANDS = {
     "undo": cmd_undo,
     "import_model": cmd_import_model,
     "export_model": cmd_export_model,
+    "set_keyframe": cmd_set_keyframe,
+    "set_frame_range": cmd_set_frame_range,
+    "render_animation_preview": cmd_render_animation_preview,
 }
 
 # Commands that change the scene get their own undo step.
 MUTATING = {"execute_code", "create_primitive", "set_transform", "set_material",
-            "add_light", "set_camera", "delete_object", "import_model"}
+            "add_light", "set_camera", "delete_object", "import_model",
+            "set_keyframe", "set_frame_range"}
 
 
 def _process_queue():
