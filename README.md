@@ -93,6 +93,7 @@ Then restart Claude Desktop.
 | `execute_blender_code` | Runs Python inside Blender (`bpy` is already imported). Use `print()` to return output. If the code fails, the error includes what it printed before the failure and the traceback. |
 | `get_viewport_screenshot` | Returns a PNG of the 3D viewport (`max_size` defaults to 1024 px). |
 | `render_image` | Renders with the active camera and returns the image. A `filepath` must be a `.png` inside this project folder or the system temp folder. |
+| `set_render_settings` | Sets the engine (Eevee, Cycles, Workbench), samples, resolution, and Cycles CPU or GPU (Metal on a Mac). With no arguments, just reports the current settings. Choosing GPU also changes Blender's Cycles device preferences. |
 | `create_primitive` | Adds a cube, plane, UV sphere, ico sphere, cylinder, cone, torus, or monkey. |
 | `set_transform` | Sets an object's location, rotation, and scale. |
 | `set_material` | Creates or updates a material (color, metallic, roughness, emission) and assigns it. |

@@ -261,6 +261,27 @@ TOOLS = [
         },
     },
     {
+        "name": "set_render_settings",
+        "description": "Set the render engine, samples, resolution, and Cycles device (CPU or GPU, e.g. Metal "
+                       "on a Mac). Returns the resulting settings; call with no arguments to just read them. "
+                       "Choosing GPU also changes Blender's Cycles device preferences.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "engine": {"type": "string", "enum": ["eevee", "cycles", "workbench"]},
+                "samples": {"type": "integer", "minimum": 1, "maximum": 65536,
+                            "description": "Render samples (Eevee or Cycles)"},
+                "resolution": {"type": "array", "items": {"type": "integer", "minimum": 4, "maximum": 16384},
+                               "minItems": 2, "maxItems": 2, "description": "[width, height] in px"},
+                "resolution_percentage": {"type": "integer", "minimum": 1, "maximum": 100},
+                "device": {"type": "string", "enum": ["CPU", "GPU"], "description": "Cycles only"},
+                "gpu_backend": {"type": "string", "enum": ["METAL", "CUDA", "OPTIX", "HIP", "ONEAPI"],
+                                "description": "With device GPU. Default: METAL on a Mac"},
+                "denoise": {"type": "boolean", "description": "Cycles only"},
+            },
+        },
+    },
+    {
         "name": "undo",
         "description": "Undo the last step(s) in Blender. Each MCP change is one step.",
         "inputSchema": {
@@ -273,7 +294,8 @@ TOOLS = [
 
 # Tools forwarded as-is to the add-on command of the same name; result returned as JSON.
 TYPED_TOOLS = {"create_primitive", "set_transform", "set_material", "add_light",
-               "set_camera", "delete_object", "undo", "set_keyframe", "set_frame_range"}
+               "set_camera", "delete_object", "undo", "set_keyframe", "set_frame_range",
+               "set_render_settings"}
 
 
 def resolve_path(path, roots, exts):

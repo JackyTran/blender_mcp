@@ -732,6 +732,132 @@ def cmd_render_animation_preview(params):
             if params.get("fast", True) else saved["engine"]}
 
 
+# ---------------------------------------------------------------- render settings
+
+def _eevee_id():
+    """Eevee is BLENDER_EEVEE_NEXT in Blender 4.2-4.x and BLENDER_EEVEE elsewhere."""
+    ids = {e.identifier for e in bpy.types.RenderSettings.bl_rna.properties["engine"].enum_items}
+    return "BLENDER_EEVEE_NEXT" if "BLENDER_EEVEE_NEXT" in ids else "BLENDER_EEVEE"
+
+
+ENGINES = {"eevee": _eevee_id, "cycles": lambda: "CYCLES",
+           "workbench": lambda: "BLENDER_WORKBENCH"}
+
+
+def _cycles_prefs():
+    addon = bpy.context.preferences.addons.get("cycles")
+    if addon is None:
+        raise RuntimeError("The Cycles add-on is not enabled")
+    return addon.preferences
+
+
+def _gpu_devices(prefs, backend):
+    prefs.compute_device_type = backend
+    prefs.refresh_devices()
+    return [d for d in prefs.devices if d.type == backend]
+
+
+def _use_gpu(backend):
+    """Turn on Cycles GPU rendering with the given backend (default: Metal on Mac)."""
+    prefs = _cycles_prefs()
+    available = [t[0] for t in prefs.get_device_types(bpy.context) if t[0] != "NONE"]
+    if backend is None:
+        backend = "METAL" if "METAL" in available else (available[0] if available else None)
+    if backend is None or backend not in available:
+        raise RuntimeError(f"GPU backend {backend or ''} is not available in this Blender. "
+                           f"Available: {', '.join(available) or 'none'}")
+    old = prefs.compute_device_type
+    devices = _gpu_devices(prefs, backend)
+    if not devices:
+        _gpu_devices(prefs, old)  # put the preference back
+        raise RuntimeError(f"No {backend} GPU found on this computer. Cycles stays on the CPU")
+    for d in prefs.devices:
+        d.use = d.type == backend
+    return [d.name for d in devices]
+
+
+def _render_settings_info():
+    scene = bpy.context.scene
+    r = scene.render
+    engine = r.engine
+    info = {
+        "engine": next((k for k, f in ENGINES.items() if f() == engine), engine),
+        "resolution": [r.resolution_x, r.resolution_y],
+        "resolution_percentage": r.resolution_percentage,
+        "output_size": [r.resolution_x * r.resolution_percentage // 100,
+                        r.resolution_y * r.resolution_percentage // 100],
+    }
+    if engine == "CYCLES":
+        prefs = _cycles_prefs()
+        info.update({
+            "samples": scene.cycles.samples,
+            "denoise": scene.cycles.use_denoising,
+            "device": scene.cycles.device,
+            "gpu_backend": prefs.compute_device_type,
+            "gpu_devices": [d.name for d in prefs.devices if d.use and d.type != "CPU"],
+        })
+    elif engine == _eevee_id():
+        info["samples"] = scene.eevee.taa_render_samples
+    return info
+
+
+def cmd_set_render_settings(params):
+    scene = bpy.context.scene
+    r = scene.render
+    engine = params.get("engine")
+    if engine is not None:
+        engine = engine.lower()
+        if engine not in ENGINES:
+            raise ValueError(f"'engine' must be one of: {', '.join(ENGINES)}")
+    samples = _int(params, "samples", minimum=1)
+    if samples is not None and samples > 65536:
+        raise ValueError("'samples' must be 65536 or less")
+    res = params.get("resolution")
+    if res is not None:
+        if not isinstance(res, list) or len(res) != 2 or not all(
+                isinstance(v, int) and not isinstance(v, bool) and 4 <= v <= 16384 for v in res):
+            raise ValueError("'resolution' must be [width, height], whole numbers from 4 to 16384")
+    pct = _int(params, "resolution_percentage", minimum=1)
+    if pct is not None and pct > 100:
+        raise ValueError("'resolution_percentage' must be 1-100")
+    device = params.get("device")
+    if device is not None:
+        device = device.upper()
+        if device not in ("CPU", "GPU"):
+            raise ValueError("'device' must be CPU or GPU")
+    backend = params.get("gpu_backend")
+    backend = backend.upper() if backend else None
+    if backend is not None and device != "GPU":
+        raise ValueError("'gpu_backend' needs 'device': 'GPU'")
+    denoise = params.get("denoise")
+
+    # Check everything first, so a bad value changes nothing.
+    target = ENGINES[engine]() if engine is not None else r.engine
+    is_cycles = target == "CYCLES"
+    if (device is not None or denoise is not None) and not is_cycles:
+        raise ValueError("'device' and 'denoise' apply to Cycles only. Set 'engine': 'cycles'")
+    if samples is not None and not is_cycles and target != _eevee_id():
+        raise ValueError("'samples' applies to Eevee and Cycles only")
+    if device == "GPU":
+        _use_gpu(backend)  # raises, changing nothing, if there is no GPU
+
+    r.engine = target
+    if samples is not None:
+        if is_cycles:
+            scene.cycles.samples = samples
+        else:
+            scene.eevee.taa_render_samples = samples
+    if device is not None:
+        scene.cycles.device = device
+    if denoise is not None:
+        scene.cycles.use_denoising = bool(denoise)
+    if res is not None:
+        r.resolution_x, r.resolution_y = res
+    if pct is not None:
+        r.resolution_percentage = pct
+    return _render_settings_info()
+
+
 # ---------------------------------------------------------------- undo
 
 def _undo_push(message):
@@ -780,12 +906,13 @@ COMMANDS = {
     "set_keyframe": cmd_set_keyframe,
     "set_frame_range": cmd_set_frame_range,
     "render_animation_preview": cmd_render_animation_preview,
+    "set_render_settings": cmd_set_render_settings,
 }
 
 # Commands that change the scene get their own undo step.
 MUTATING = {"execute_code", "create_primitive", "set_transform", "set_material",
             "add_light", "set_camera", "delete_object", "import_model",
-            "set_keyframe", "set_frame_range"}
+            "set_keyframe", "set_frame_range", "set_render_settings"}
 
 
 def _process_queue():
